@@ -1,0 +1,187 @@
+# Weekly IndexNow submission for neato.com (replaces the n8n "IndexNow Weekly Update" workflow).
+#
+# What it does:
+#   1. Downloads https://neato.com/sitemap.xml (follows a sitemap index if Framer ever splits it)
+#   2. Confirms the IndexNow key file is live on neato.com
+#   3. Submits every sitemap URL to IndexNow (Bing, Yandex, Seznam, Naver, Yep all share submissions)
+#   4. Fails the run, which makes GitHub email you, if anything goes wrong
+#
+# Run it by hand: Actions tab -> "IndexNow weekly submit" -> Run workflow.
+#   Tick "Dry run" to see the URL list without sending anything.
+
+name: IndexNow weekly submit
+
+on:
+  schedule:
+    # GitHub cron runs in UTC. 08:17 UTC on Sunday = 12:17 AM PST (1:17 AM during daylight time).
+    # The odd minute avoids GitHub's busy top-of-hour queue, which can delay scheduled runs.
+    - cron: "17 8 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: list URLs but do not submit to IndexNow"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indexnow
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SITEMAP_URL: https://neato.com/sitemap.xml
+      INDEXNOW_HOST: neato.com
+      # The key is public by design (it is served at the keyLocation URL), so it is safe to keep here.
+      INDEXNOW_KEY: 7be1fc1b6bf64bb6ad46de74ea688d8b
+      INDEXNOW_KEY_LOCATION: https://neato.com/7be1fc1b6bf64bb6ad46de74ea688d8b.txt
+      INDEXNOW_ENDPOINT: https://api.indexnow.org/indexnow
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+    steps:
+      - name: Submit sitemap URLs to IndexNow
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time
+          import urllib.request, urllib.error
+          import xml.etree.ElementTree as ET
+          from urllib.parse import urlparse
+
+          SITEMAP_URL  = os.environ["SITEMAP_URL"]
+          HOST         = os.environ["INDEXNOW_HOST"].lower()
+          KEY          = os.environ["INDEXNOW_KEY"]
+          KEY_LOCATION = os.environ["INDEXNOW_KEY_LOCATION"]
+          ENDPOINT     = os.environ["INDEXNOW_ENDPOINT"]
+          DRY_RUN      = os.environ.get("DRY_RUN", "false").lower() == "true"
+          SUMMARY      = os.environ.get("GITHUB_STEP_SUMMARY")
+          UA           = "neato-indexnow-action/1.0 (+https://neato.com)"
+          BATCH        = 10000  # IndexNow max URLs per request
+
+          def log(msg=""):
+              print(msg, flush=True)
+
+          def summary(md):
+              if SUMMARY:
+                  with open(SUMMARY, "a", encoding="utf-8") as f:
+                      f.write(md + "\n")
+
+          def fail(msg):
+              print(f"::error::{msg}", flush=True)
+              summary(f"### ❌ IndexNow run failed\n\n{msg}")
+              sys.exit(1)
+
+          def fetch(url, tries=3):
+              last = None
+              for attempt in range(1, tries + 1):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": UA})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return r.read()
+                  except Exception as e:  # network blips, 5xx, etc.
+                      last = e
+                      log(f"  fetch attempt {attempt}/{tries} failed for {url}: {e}")
+                      if attempt < tries:
+                          time.sleep(5 * attempt)
+              raise last
+
+          def local(tag):
+              return tag.rsplit("}", 1)[-1]
+
+          def collect(url, depth=0):
+              try:
+                  root = ET.fromstring(fetch(url))
+              except ET.ParseError as e:
+                  fail(f"Could not parse sitemap XML at {url}: {e}")
+              locs = [el.text.strip() for el in root.iter() if local(el.tag) == "loc" and el.text and el.text.strip()]
+              if local(root.tag) == "sitemapindex":
+                  if depth >= 2:
+                      fail(f"Sitemap index nesting too deep at {url}")
+                  out = []
+                  for child in locs:
+                      out += collect(child, depth + 1)
+                  return out
+              return locs
+
+          # 1. Sitemap -> URL list
+          log(f"Fetching sitemap: {SITEMAP_URL}")
+          try:
+              raw = collect(SITEMAP_URL)
+          except Exception as e:
+              fail(f"Could not download the sitemap ({SITEMAP_URL}): {e}")
+
+          urls, skipped, seen = [], [], set()
+          for u in raw:
+              if urlparse(u).hostname and urlparse(u).hostname.lower() == HOST:
+                  if u not in seen:
+                      seen.add(u)
+                      urls.append(u)
+              else:
+                  skipped.append(u)
+
+          if skipped:
+              log(f"::warning::Skipped {len(skipped)} URL(s) not on {HOST} (IndexNow rejects other hosts): {skipped[:5]}")
+          if not urls:
+              fail(f"The sitemap had no URLs on {HOST}. Nothing was submitted.")
+          log(f"Found {len(urls)} URL(s) on {HOST}.")
+
+          # 2. Key file must be live, or IndexNow will reject the submission
+          try:
+              key_body = fetch(KEY_LOCATION).decode("utf-8", "replace").strip()
+          except Exception as e:
+              fail(f"IndexNow key file is not reachable at {KEY_LOCATION}: {e}")
+          if key_body != KEY:
+              fail(f"Key file at {KEY_LOCATION} does not contain the expected key. Check the Framer well-known/root file.")
+          log("Key file verified.")
+
+          if DRY_RUN:
+              log("\nDRY RUN - nothing sent. URLs that would be submitted:")
+              for u in urls:
+                  log(f"  {u}")
+              summary(f"### 🧪 IndexNow dry run\n\n{len(urls)} URLs on `{HOST}` would be submitted. Nothing was sent.\n\n"
+                      + "\n".join(f"- {u}" for u in urls))
+              sys.exit(0)
+
+          # 3. Submit
+          meanings = {
+              400: "Bad request - the request body was invalid.",
+              403: "Forbidden - the key was not valid (key file missing or doesn't match).",
+              422: "Unprocessable - URLs don't belong to the host, or the key doesn't match the protocol schema.",
+              429: "Too many requests - IndexNow is rate-limiting this site. Try again later.",
+          }
+          results = []
+          for i in range(0, len(urls), BATCH):
+              chunk = urls[i:i + BATCH]
+              body = json.dumps({"host": HOST, "key": KEY, "keyLocation": KEY_LOCATION, "urlList": chunk}).encode("utf-8")
+              req = urllib.request.Request(ENDPOINT, data=body, method="POST",
+                                           headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": UA})
+              status, detail = None, ""
+              for attempt in range(1, 4):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          status = r.status
+                      break
+                  except urllib.error.HTTPError as e:
+                      status, detail = e.code, e.read()[:500].decode("utf-8", "replace")
+                      if e.code < 500:
+                          break
+                  except Exception as e:
+                      status, detail = None, str(e)
+                  if attempt < 3:
+                      log(f"  submit attempt {attempt}/3 failed ({status or detail}); retrying")
+                      time.sleep(10 * attempt)
+              results.append((len(chunk), status))
+              if status not in (200, 202):
+                  why = meanings.get(status, detail or "No response from IndexNow.")
+                  fail(f"IndexNow returned {status} for a batch of {len(chunk)} URLs. {why}")
+              log(f"Submitted {len(chunk)} URL(s): HTTP {status} {'OK' if status == 200 else 'Accepted (key validation pending)'}")
+
+          total = sum(n for n, _ in results)
+          summary(f"### ✅ IndexNow submission complete\n\n"
+                  f"- **URLs submitted:** {total}\n- **Host:** `{HOST}`\n"
+                  f"- **IndexNow response:** {', '.join(str(s) for _, s in results)}\n")
+          log(f"\nDone. {total} URL(s) submitted to IndexNow.")
+          PY
